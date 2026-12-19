@@ -282,8 +282,10 @@ export interface DispatcherConfig {
    * stand in for it — 90 or 100 would each change a decision some reading makes
    * today — and `null` is not an eraser anywhere in this config (ADR 0002). It
    * relaxes the session margin only: the weekly pass, the destination's other
-   * budget and every hold apply as before. Must be at least `sessionSwitchAt`
-   * in the final merged config, or it is warned about and disabled.
+   * budget and every hold apply as before. A metered alternate is eligible only
+   * under this override; its 0% is refused on the margin. Must be at least
+   * `sessionSwitchAt` in the final merged config, or it is warned about and
+   * disabled.
    */
   sessionAlwaysSwitchAt?: number;
   /**

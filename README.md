@@ -623,7 +623,7 @@ for a one-element list.
 | `sessionSwitchAt` | `75` | Used-percent at which the primary's **session** budget is considered tight |
 | `weeklySwitchAt` | `90` | The same for its **weekly** budget, deliberately higher — see [the policy](#the-policy) |
 | `margin` | `10` | An alternate must be **more than** this many points healthier, on the budget that triggered the move |
-| `sessionAlwaysSwitchAt` | unset — off | At or above it the primary's **session** margin is set aside and the first alternate, **in the order you listed**, whose session budget is strictly below it is chosen. Must be at least `sessionSwitchAt`; 0–100, fractional allowed. An invalid ordering in the final merged config warns and disables this override alone. |
+| `sessionAlwaysSwitchAt` | unset — off | At or above it the primary's **session** margin is set aside and the first alternate, **in the order you listed**, whose session budget is strictly below it is chosen. A metered alternate (DeepSeek) is eligible only here, never on the margin. Must be at least `sessionSwitchAt`; 0–100, fractional allowed. An invalid ordering in the final merged config warns and disables this override alone. |
 | `ttlMs` | `180000` | How long a quota reading is reused |
 | `railGauge` | `true` | Show the [rail gauge](#the-rail-gauge) in the footer. `false` clears it. |
 | `pollMs` | `300000` | How often to re-evaluate while a session is open |
@@ -1024,29 +1024,36 @@ they are weighed separately:
 The metered rail imposes neither, so only a budget a rail **carries** can be
 missing, and an uncarried one is 0% by construction rather than by reading. That
 distinction is what lets the metered rail take work off a session-tight primary
-without being refused for a session cap it does not have.
+under the override without being refused for a session cap it does not have. Its
+0% is not *headroom*, though: it has no budget to spend down, so clearing a
+margin by 0% would send work to the paid per-token rail the moment the primary
+became tight.
 
 1. **Session first.** If the primary's session budget is at or above
    `sessionSwitchAt`, the alternates are walked **in the order you listed them**
    and the first one whose session budget is more than `margin` points healthier
-   wins. A destination that carries no session budget — the metered rail —
-   competes on 0% there; a primary that carries none never starts one. When
-   `sessionAlwaysSwitchAt` is configured and the primary's session budget has
-   also reached it, that margin is set aside for the rest of the
+   wins. A metered destination carries no budget to be healthier by, so it is
+   **refused on the margin**; a primary that carries no budget never starts a
+   walk. When `sessionAlwaysSwitchAt` is configured and the primary's session
+   budget has also reached it, that margin is set aside for the rest of the
    walk: an alternate is eligible as soon as its session budget is **strictly
    below** `sessionAlwaysSwitchAt`, and one at or above it is refused whatever
-   the margin would have said. The override activates at exactly the threshold —
-   inclusive on the primary, exclusive on the destination — and it *replaces*
-   the margin rather than widening it, so it never lands work on a rail already
-   under the same pressure. It stays a priority walk, not a healthiest-rail
-   rule. It reaches the session budget only: the weekly pass, the destination's
+   the margin would have said. A metered alternate competes on 0% here and is
+   therefore chosen at the override, which is the only way it becomes a
+   destination. The override activates at exactly the threshold — inclusive on
+   the primary, exclusive on the destination — and it *replaces* the margin
+   rather than widening it, so it never lands work on a rail already under the
+   same pressure. It stays a priority walk, not a healthiest-rail rule. It
+   reaches the session budget only: the weekly pass, the destination's
    other-budget guard and every hold still apply, and when no alternate
    qualifies the primary is preferred again.
 2. **Weekly is a backstop.** If the session walk did not switch, the same walk
    runs on the weekly budget under its own `weeklySwitchAt`. Each comparison is
    like with like — session against the alternate's session, weekly against its
    weekly — so a spent week is not masked by a merely tight session: an
-   alternate that is tight on the week is refused by both passes.
+   alternate that is tight on the week is refused by both passes. This walk
+   always uses the margin, so a metered alternate is refused here too; it is
+   reached only through the session override.
 3. **The destination has to be somewhere worth going.** A rail is only a valid
    target if — besides being better on the budget that triggered the move — it
    is **not itself tight on the other budget**, when it carries that budget at
@@ -1090,7 +1097,7 @@ without being refused for a session cap it does not have.
    explainable rather than looking like a refusal.
 
 Worked through with `sessionSwitchAt: 70`, `margin: 30` and
-`sessionAlwaysSwitchAt: 90`, one alternate, both rails readable:
+`sessionAlwaysSwitchAt: 90`, one quota-capped alternate, both rails readable:
 
 | Primary session | Alternate session | Selected | Why |
 | ---: | ---: | --- | --- |
@@ -1111,6 +1118,10 @@ the threshold, so it wins and the healthier second is never consulted — priori
 order is the intent the numbers cannot express, see
 [0002](docs/adr/0002-removal-and-alternates.md).
 
+If that alternate is DeepSeek instead, its 0% is refused on the margin: primary
+70 still selects the primary, and every row at 90 or above — where the override
+is active — selects the metered alternate.
+
 A model this pi cannot spawn is the opposite case: it is *known bad*, not a
 missing reading, so it is dropped from consideration — a primary that cannot be
 spawned holds, and an unknown alternate is dropped — because no reading could
@@ -1118,7 +1129,9 @@ make it spawnable.
 
 A rail is *metered* when it is billed per token rather than quota-capped. That
 is a real reading of zero pressure, not a gap, so unlike everything else in
-rule 5 it never holds — which is what makes DeepSeek a usable resting place.
+rule 5 it never holds — which is what makes DeepSeek a usable resting place, but
+still only one the override reaches: zero pressure is not quota headroom to
+clear a margin with.
 
 Weighing the two budgets as a single number is the obvious simplification, and
 it is wrong: the weekly figure is almost always the larger of the two, so it
@@ -1131,7 +1144,8 @@ the Claude subscription, `openai/*` and `openai-codex/*` the ChatGPT subscriptio
 `antigravity/*` one of the two Antigravity pools (the Gemini models, and the
 Claude/GPT models it proxies) that share one login.
 `deepseek/*` is metered per token rather than capped, so it reports no windows at
-all and is never tight — it is the resting place.
+all and is never tight — it is the resting place, chosen only at
+`sessionAlwaysSwitchAt`.
 
 One thing this deliberately does *not* do is predict exhaustion. A weekly budget
 at 65% with a third of the week gone is burning at roughly twice its sustainable

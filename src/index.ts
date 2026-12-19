@@ -618,8 +618,11 @@ function isInside({ dir, file }: { dir: string; file: string }): boolean {
  * replaces the margin rule rather than widening it and applies to the session
  * pass alone: the weekly pass always weighs the margin, so the override can
  * never relax the session eligibility of a weekly-triggered switch, and when
- * nothing qualifies the ordinary fallback restores the primary. README's "The
- * policy" has the worked rules and boundaries.
+ * nothing qualifies the ordinary fallback restores the primary. A metered
+ * destination is eligible only under that override: it carries no budget, so
+ * its 0% reading cannot clear a margin and would otherwise win every margin
+ * walk the moment the primary became tight. README's "The policy" has the
+ * worked rules and boundaries.
  *
  * Containment is checked here even though the config seam validates names:
  * `decide` is handed a hand-built `AgentDefinition` and a `DispatcherConfig`
@@ -747,6 +750,22 @@ export function decide(
         continue;
       }
       const altUsed = budgetUsed(state, budget)!;
+
+      // A metered destination carries no budget to compare against, so its 0%
+      // reading is not headroom and the margin cannot speak for it: letting it
+      // win the margin sends work to the paid per-token rail the moment the
+      // primary crosses `sessionSwitchAt`. It is a resting place, reached only
+      // when `sessionAlwaysSwitchAt` sets the margin aside.
+      if (state.metered && rule.kind === "margin") {
+        // The weekly pass always uses the margin, so pointing a weekly
+        // rejection at `sessionAlwaysSwitchAt` would offer an override that
+        // cannot make the rail eligible there.
+        const reach = budget === "session" ? "; eligible only under sessionAlwaysSwitchAt" : "";
+        rejected.push(
+          `rejected ${candidate.model} on ${candidate.rail} (metered rail, no budget to clear the margin${reach})`,
+        );
+        continue;
+      }
 
       // A destination that is tight on its *other* budget would block this work
       // just as surely, so switching there trades one cap for another rather
