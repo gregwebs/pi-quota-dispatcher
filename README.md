@@ -125,11 +125,10 @@ Agent files found in ~/.pi/agent/agents:
 Then run /quota-dispatch: the next pass picks up the edit and shows what it would do.
 ```
 
-The snippet is built from the model each agent file **already** declares, and
-each model's `rail` is derived from its prefix and registered once under
-`models`, so the snippet is inert until you paste it. A file with no model, or
-with a model whose prefix is not one of the rails this extension reads, is
-listed but left out rather than guessed at.
+The snippet is built from the model each agent file **already** declares. A
+model already registered in `models` keeps that entry's `rail`; an unregistered
+model falls back to its recognised prefix, and one with neither is listed but
+left out rather than guessed at. The snippet is inert until you paste it.
 
 One session-status decision holds a footer line on every reason, including
 `resume` and `fork`, while the notice appropriate to the facts appears only on
@@ -1158,7 +1157,8 @@ stale-but-sane one.
 **It never touches your notes.** Only the uncommented `model:` line is rewritten
 — plus the uncommented `thinking:` line, and only when a level actually resolved.
 `# model:` alternatives, `fallbackModels:` blocks, a commented-out `# thinking:`
-note, and everything else in the frontmatter and body survive byte-for-byte. See
+note, and everything else in the frontmatter and body — including their line
+endings — survive byte-for-byte; an inserted line takes its anchor's ending. See
 [Thinking levels](#thinking-levels) for the one guarantee that line comes with,
 and ADR
 [0004](docs/adr/0004-thinking-levels.md) for why it is only ever forward.

@@ -146,7 +146,15 @@ import { parseAgentName, parseModelId } from "./identifiers.ts";
 import { validatedEntries, validatedKeys } from "./validated-keys.ts";
 
 // The models module resolves a config's model ids against the pi that is running.
-import { checkModels, modelLookup, type DroppedAlternate, type ModelMiss, unknownModelNote } from "./models.ts";
+import {
+  checkModels,
+  modelLookup,
+  splitModelId,
+  type DroppedAlternate,
+  type ModelLookup,
+  type ModelMiss,
+  unknownModelNote,
+} from "./models.ts";
 
 // The coordination module is where a write to a shared agent file is made safe,
 // and the only thing in this extension that takes a lock.
@@ -177,6 +185,7 @@ import { applySkillBinding, explicitSkill, type AgentFileSelection } from "./ski
 import {
   CLAUDE_PING_COOLDOWN_MS,
   CLAUDE_PING_TIMEOUT_MS,
+  claudePingEnv,
   isDefaultClaudeCredsPath,
   refreshPlan,
   type ClaudePing,
@@ -920,6 +929,18 @@ function frontmatter(src: string): string | undefined {
 /** The uncommented `model:` line, capturing everything after the colon. */
 const MODEL_LINE = /^model:[ \t]*(.*?)[ \t]*$/m;
 
+// Insertion anchors stop before `\r` so the bytes after them are the line-ending
+// evidence. This keeps a CRLF insertion from doubling the carriage return.
+const NAME_INSERTION_LINE = /^name:[^\r\n]*/m;
+const MODEL_INSERTION_LINE = /^model:[^\r\n]*/m;
+
+function insertAfterLine(head: string, anchor: RegExp, line: string): string {
+  return head.replace(anchor, (anchoredLine, offset, source) => {
+    const lineEnding = source.startsWith("\r\n", offset + anchoredLine.length) ? "\r\n" : "\n";
+    return `${anchoredLine}${lineEnding}${line}`;
+  });
+}
+
 /**
  * Strip one layer of quoting and any trailing comment, so the value read here is
  * the model the file actually declares rather than the bytes around it.
@@ -1009,8 +1030,8 @@ export function upsertModel(src: string, model: ModelId): string | null {
     if (activeModel(head) === model) return src;
     return head.replace(MODEL_LINE, line) + tail;
   }
-  if (/^name:[^\n]*$/m.test(head)) {
-    return head.replace(/^name:[^\n]*$/m, (l) => `${l}\n${line}`) + tail;
+  if (NAME_INSERTION_LINE.test(head)) {
+    return insertAfterLine(head, NAME_INSERTION_LINE, line) + tail;
   }
   return null;
 }
@@ -1070,11 +1091,11 @@ export function upsertThinking(src: string, thinking: ThinkingLevel | undefined)
   }
   // Beside the model it qualifies where there is one, and after `name:`, where
   // `upsertModel` puts a model line it has to insert.
-  if (MODEL_LINE.test(head)) {
-    return head.replace(MODEL_LINE, (l) => `${l}\n${line}`) + tail;
+  if (MODEL_INSERTION_LINE.test(head)) {
+    return insertAfterLine(head, MODEL_INSERTION_LINE, line) + tail;
   }
-  if (/^name:[^\n]*$/m.test(head)) {
-    return head.replace(/^name:[^\n]*$/m, (l) => `${l}\n${line}`) + tail;
+  if (NAME_INSERTION_LINE.test(head)) {
+    return insertAfterLine(head, NAME_INSERTION_LINE, line) + tail;
   }
   return src;
 }
@@ -1448,11 +1469,16 @@ export function agentSelectionReader(agentDir: string): (agent: AgentName) => Pr
  * the two cannot disagree about what counts as derivable. A file is left out —
  * not guessed at — when it names no agent (a scoped file, which no route can
  * target), when a second readable file claims its name, when it declares no
- * model, when its prefix names a rail we do not know, or when the config seam
- * would reject its name. Every one of those would produce a table that warns the
- * moment it was pasted: a contested name would be held, not dispatched.
+ * model, when neither its registration nor its prefix names a rail, or when the
+ * config seam would reject its name. Every one of those would produce a table
+ * that warns the moment it was pasted: a contested name would be held, not
+ * dispatched.
  */
-function derivableCandidates(files: AgentFile[]): Array<[AgentName, Candidate]> {
+function derivableCandidates(
+  files: AgentFile[],
+  modelDefaults?: Record<ModelId, ModelDefault>,
+  modelAvailability?: ModelLookup,
+): Array<[AgentName, Candidate]> {
   const claims = new Map<string, number>();
   for (const file of files) {
     if (file.kind !== "agent" || file.unreadable) continue;
@@ -1466,10 +1492,25 @@ function derivableCandidates(files: AgentFile[]): Array<[AgentName, Candidate]> 
     if ((claims.get(file.name) ?? 0) > 1) continue;
     const name = parseAgentName(file.name);
     if ("rejection" in name) continue;
-    const rail = railFromModel(file.model);
-    if (rail === undefined) continue;
     const model = parseModelId(file.model);
     if ("rejection" in model) continue;
+    const registration = modelDefaults !== undefined && Object.hasOwn(modelDefaults, model.value)
+      ? modelDefaults[model.value]
+      : undefined;
+    // A registration is newly enough evidence to make an otherwise unknown
+    // prefix proposable, so preserve `checkModels`' known-bad rule when pi can
+    // answer: an unspawnable registered model is not resurrected as a proposal.
+    if (registration !== undefined && modelAvailability !== undefined) {
+      const split = splitModelId(model.value);
+      if (split === undefined || !modelAvailability(split.provider, split.modelId)) continue;
+    }
+    // Registration wins even if it contradicts the prefix: it is the user's
+    // statement of which account draws the work, while a prefix is only a
+    // default for a model nobody registered. A rail-less registration therefore
+    // does not fall through to the prefix and cannot turn an incomplete table
+    // entry into a guess.
+    const rail = registration === undefined ? railFromModel(model.value) : registration.rail;
+    if (rail === undefined) continue;
     candidates.push([name.value, { model: model.value, rail }]);
   }
   return candidates;
@@ -1477,19 +1518,24 @@ function derivableCandidates(files: AgentFile[]): Array<[AgentName, Candidate]> 
 
 /**
  * A paste-ready config fragment built from the agent files found: each file's
- * current `model:` becomes one primary, and the rail derived from that model's
- * prefix is registered once in the `models` table, so the candidates themselves
- * name only a model.
+ * current `model:` becomes one primary, and its registered rail — or, for an
+ * unregistered model, the rail its prefix implies — is registered once in the
+ * `models` table, so the candidates themselves name only a model.
  *
- * A file whose model has no recognised prefix contributes nothing — inventing a
- * rail would be a guess the user then pastes and the loader then warns about —
- * and neither does a file that declares no model at all. Returns the lines of a
- * JSON object, so the caller can indent it into a message.
+ * A file whose model has neither registration nor recognised prefix contributes
+ * nothing — inventing a rail would be a guess the user then pastes and the
+ * loader then warns about — and neither does a file that declares no model at
+ * all. Returns the lines of a JSON object, so the caller can indent it into a
+ * message.
  */
-export function agentTableSnippet(files: AgentFile[]): string[] {
+export function agentTableSnippet(
+  files: AgentFile[],
+  modelDefaults?: Record<ModelId, ModelDefault>,
+  modelAvailability?: ModelLookup,
+): string[] {
   const models: Record<string, ModelDefault> = {};
   const agents: Record<string, { primary: { model: string } }> = {};
-  for (const [name, candidate] of derivableCandidates(files)) {
+  for (const [name, candidate] of derivableCandidates(files, modelDefaults, modelAvailability)) {
     models[candidate.model] = { rail: candidate.rail };
     agents[name] = { primary: { model: candidate.model } };
   }
@@ -1524,8 +1570,8 @@ export function describeAgentFiles(files: AgentFile[]): string[] {
 
 /**
  * What a fresh, unconfigured install has to say for itself: which file to
- * configure, a paste-ready snippet built from the agent files it found, and the
- * list of those files.
+ * configure, a paste-ready snippet built from the agent files it found and its
+ * existing model registrations, and the list of those files.
  *
  * Pure, and separate from the UI call, so the wording is testable without a
  * terminal. Unlike `describeAgentFiles` this is not a report — it exists to be
@@ -1535,14 +1581,16 @@ export function unconfiguredNotice(
   configPath: string,
   agentDir: string,
   files: AgentFile[],
+  modelDefaults?: Record<ModelId, ModelDefault>,
+  modelAvailability?: ModelLookup,
 ): string[] {
   const lines = [
     "quota-dispatcher: no agents are configured, so nothing is managed yet.",
     `Name them in ${configPath} to start routing.`,
   ];
 
-  if (derivableCandidates(files).length) {
-    lines.push("For example:", "", ...agentTableSnippet(files));
+  if (derivableCandidates(files, modelDefaults, modelAvailability).length) {
+    lines.push("For example:", "", ...agentTableSnippet(files, modelDefaults, modelAvailability));
   } else if (files.length) {
     // A snippet of `{"agents": {}}` would configure nothing, so say why there
     // is nothing to paste rather than print it.
@@ -2158,9 +2206,14 @@ export function createDispatcher(
   const keychain =
     deps.readKeychain ??
     (isDefaultClaudeCredsPath(cfg.claudeCredsPath) ? keychainReader() : undefined);
+  // The ping and its sticky-halt identity share one captured environment: a
+  // later PATH change must not make a halt stale or live for a different binary.
+  // Running a resolved path instead would change the deliberately name-based
+  // ping command, so the capture keeps both sides on its existing lookup.
+  const claudePingEnvironment = claudePingEnv(process.env);
   // The mode and the default-path rule are resolved once, here, so the read that
   // skips a ping and the plan that would run one cannot disagree about why.
-  const plan = refreshPlan(cfg, deps.refreshClaude);
+  const plan = refreshPlan(cfg, deps.refreshClaude, claudePingEnvironment);
   // The Antigravity credential reads its file and, when that token is expired,
   // asks pi to renew it. Built here rather than per read so the delegated
   // refresh is single-flight for this dispatcher, and handed the paths and the
@@ -2182,11 +2235,11 @@ export function createDispatcher(
   // fifteen, so a hit that re-armed would push the retry out forever and the
   // ping would never be tried again after a transient failure.
   //
-  // The install the sticky halt is keyed to. Resolved at most once per read, and
-  // only when there is a halt to validate or a ping is about to run — the latter
-  // so an `undiverted` verdict can be recorded against the install that actually
-  // ran. Not tied to expiry: a usable-token read validates an existing halt too.
-  const claudeIdentity = deps.claudeIdentity ?? (() => claudeInstall());
+  // The install the sticky halt is keyed to. The injected seam remains lazy so
+  // a test can observe the read that needs it; the default resolves from the
+  // ping's captured environment for the same reason. Not tied to expiry: a
+  // usable-token read validates an existing halt too.
+  const claudeIdentity = deps.claudeIdentity ?? (() => claudeInstall(claudePingEnvironment));
 
   /**
    * The line one verdict earns, and the gate it arms. `undefined` for a verdict
@@ -2901,7 +2954,10 @@ async function announceSessionStatus(
       const configPath =
         loaded.files.find((file) => file.source === "global")?.path ?? globalConfigPath();
       const files = await readAgentFiles(agentDir);
-      ctx.ui.notify(unconfiguredNotice(configPath, agentDir, files).join("\n"), "warning");
+      ctx.ui.notify(
+        unconfiguredNotice(configPath, agentDir, files, loaded.config.models, modelLookup(ctx)).join("\n"),
+        "warning",
+      );
     }
   }
 }
