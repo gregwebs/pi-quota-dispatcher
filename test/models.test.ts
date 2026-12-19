@@ -645,9 +645,9 @@ test("a model-id miss is dropped while an unreadable rail holds — the asymmetr
       candidate("deepseek/deepseek-flash", "deepseek"),
     ],
   });
-  const cfg = config({ planner: route() });
+  const cfg = config({ planner: route() }, { sessionAlwaysSwitchAt: 90 });
   const tightPrimary = railState("claude", { session: 90, weekly: 0 });
-  const healthyDeepseek = railState("deepseek", { session: 5, weekly: 0 });
+  const meteredDeepseek: RailReading = { rail: "deepseek", ok: true, windows: [], metered: true, note: "metered" };
 
   // A. The codex reading is fine; this pi just does not know the model. Known
   // bad: dropped, so the second alternate wins.
@@ -660,7 +660,7 @@ test("a model-id miss is dropped while an unreadable rail holds — the asymmetr
   const a = decide(
     definitionOf("planner", checkedA.config),
     checkedA.config.agents[agentName("planner")],
-    railMap(tightPrimary, railState("codex", { session: 10, weekly: 0 }), healthyDeepseek),
+    railMap(tightPrimary, railState("codex", { session: 10, weekly: 0 }), meteredDeepseek),
     checkedA.config,
   );
   assert.equal(a.kind, "assign", `an unknown model must be dropped, not held: ${a.kind} — ${a.why}`);
@@ -681,7 +681,7 @@ test("a model-id miss is dropped while an unreadable rail holds — the asymmetr
   const b = decide(
     definitionOf("planner", checkedB.config),
     checkedB.config.agents[agentName("planner")],
-    railMap(tightPrimary, unreadableCodex, healthyDeepseek),
+    railMap(tightPrimary, unreadableCodex, meteredDeepseek),
     checkedB.config,
   );
   assert.equal(b.kind, "hold", `an unreadable rail must hold, got ${b.kind}: ${b.why}`);

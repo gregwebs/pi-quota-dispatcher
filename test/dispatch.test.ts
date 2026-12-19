@@ -771,8 +771,9 @@ test("a metered primary is never tight, so it is left where it is", () => {
 // ------------------------------------------------- alternates in priority order
 
 // The third pool carries both budgets, so a candidate on it can be rejected on
-// one of them. The metered rail carries neither — it reads 0% on both and is
-// always a session destination; that has its own tests below.
+// one of them. The metered rail carries neither and is refused on the margin,
+// so it is a destination only at `sessionAlwaysSwitchAt`; that has its own
+// tests below.
 const MULTI: AgentRoute = routeOf({
   primary: { model: "claude-bridge/claude-opus-5-5", rail: "claude" },
   alternates: [
@@ -855,8 +856,8 @@ test("an alternate tight on its other budget is passed over for a later usable o
 
 test("when every readable alternate is rejected and none is unreadable, the primary is assigned", () => {
   // Both alternates carry the compared budget and are within it. The metered
-  // rail carries no session cap at all — it reads 0% there and would always be
-  // eligible — so the two pools here are ones that really do have a session cap.
+  // rail carries no session cap at all and is rejected on margin, so the two
+  // pools here are ones that really do have a session cap.
   const twoPools: AgentRoute = routeOf({
     primary: { model: "claude-bridge/claude-opus-5-5", rail: "claude" },
     alternates: [
@@ -1081,15 +1082,16 @@ test("a hold still names the candidates after the provisional winner", () => {
       { model: "deepseek/deepseek-r1", rail: "deepseek" }, // never consulted
     ],
   });
+  const overrideCfg: DispatcherConfig = { ...cfg, sessionAlwaysSwitchAt: 90 };
   const d = decide(
-    definitionOf("planner", cfg),
+    definitionOf("planner", overrideCfg),
     route,
     railMap(
       railState("claude", { session: 90, weekly: 0 }),
       railState("codex", { ok: false, note: "HTTP 500" }),
-      railState("deepseek", { session: 0, weekly: 0 }),
+      railState("deepseek", { metered: true }),
     ),
-    cfg,
+    overrideCfg,
   );
   assert.equal(d.kind, "hold");
   assert.equal("file" in d, false, "a hold has no file to write");
@@ -1300,18 +1302,71 @@ test("display-only windows do not satisfy a carried budget", () => {
   assert.ok(d.why.includes("session and weekly"), d.why);
 });
 
-test("a metered alternate is never rejected for a budget it does not carry", () => {
-  const zeroBoth: DispatcherConfig = { ...cfg, sessionSwitchAt: 0, weeklySwitchAt: 0 };
+/** A Claude primary with the metered DeepSeek alternate, plus any later candidates. */
+function meteredRoute(extra: Array<{ model: string; rail: Rail }> = []): AgentRoute {
+  return routeOf({
+    primary: { model: "claude-bridge/claude-opus-5-5", rail: "claude" },
+    alternates: [{ model: "deepseek/deepseek-flash", rail: "deepseek" }, ...extra],
+  });
+}
+
+/** Readings for a metered-alternate test: the Claude primary's figures and the metered rail. */
+function meteredRails(primary: Readings, ...extra: RailReading[]): Map<Rail, RailReading> {
+  return railMap(
+    railState("claude", primary),
+    railState("deepseek", { metered: true }),
+    ...extra,
+  );
+}
+
+test("a metered alternate is not chosen on the session margin, only at sessionAlwaysSwitchAt", () => {
+  const readings = meteredRails({ session: 90, weekly: 0 });
+
+  const margin = decide(definitionOf("planner", cfg), meteredRoute(), readings, cfg);
+  assert.equal(assignedModel(margin), "claude-bridge/claude-opus-5-5");
+  assert.ok(margin.why.includes("deepseek/deepseek-flash"), margin.why);
+  assert.ok(margin.why.includes("sessionAlwaysSwitchAt"), margin.why);
+
+  const override: DispatcherConfig = { ...cfg, sessionAlwaysSwitchAt: 90 };
+  assert.equal(assignedModel(decide(definitionOf("planner", override), meteredRoute(), readings, override)), "deepseek/deepseek-flash");
+});
+
+test("a metered alternate is not chosen on the weekly margin either", () => {
+  const overrideCfg: DispatcherConfig = { ...cfg, sessionAlwaysSwitchAt: 90 };
+  const d = decide(
+    definitionOf("planner", overrideCfg),
+    meteredRoute(),
+    meteredRails({ session: 10, weekly: 95 }),
+    overrideCfg,
+  );
+  assert.equal(assignedModel(d), "claude-bridge/claude-opus-5-5");
+  assert.ok(d.why.includes("deepseek/deepseek-flash"), d.why);
+  assert.ok(!d.why.includes("sessionAlwaysSwitchAt"), d.why);
+});
+
+test("a rejected metered alternate does not hold a later capped winner", () => {
   const d = decide(
     definitionOf("planner", cfg),
-    routeOf({
-      primary: { model: "claude-bridge/claude-opus-5-5", rail: "claude" },
-      alternates: [{ model: "deepseek/deepseek-flash", rail: "deepseek" }],
-    }),
-    railMap(
-      railState("claude", { session: 20, weekly: 95 }),
-      railState("deepseek", { metered: true }),
-    ),
+    meteredRoute([{ model: "openai-codex/gpt-6-sol", rail: "codex" }]),
+    meteredRails({ session: 90, weekly: 0 }, railState("codex", { session: 20, weekly: 0 })),
+    cfg,
+  );
+  assert.equal(d.kind, "assign", d.why);
+  assert.equal(assignedModel(d), "openai-codex/gpt-6-sol");
+  assert.ok(d.why.includes("deepseek/deepseek-flash"), d.why);
+});
+
+test("a metered alternate under the override is never rejected for a budget it does not carry", () => {
+  const zeroBoth: DispatcherConfig = {
+    ...cfg,
+    sessionSwitchAt: 0,
+    weeklySwitchAt: 0,
+    sessionAlwaysSwitchAt: 20,
+  };
+  const d = decide(
+    definitionOf("planner", zeroBoth),
+    meteredRoute(),
+    meteredRails({ session: 20, weekly: 95 }),
     zeroBoth,
   );
   assert.equal(assignedModel(d), "deepseek/deepseek-flash");
